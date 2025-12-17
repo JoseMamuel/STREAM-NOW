@@ -5,13 +5,14 @@ import psycopg2
 import pymongo
 import redis
 
+
 app = FastAPI(
     title="StreamFlix - API Políglota",
     description="API con Borrado Lógico y Persistencia Políglota (Postgres, Mongo, Redis)",
     version="Final"
 )
 
-# ================= MODELOS DE DATOS =================
+# MODELOS DE DATOS
 
 class User(BaseModel):
     email: str
@@ -38,6 +39,8 @@ class WatchlistItem(BaseModel):
     note: str = None
     is_deleted: bool = False
 
+class TrendingUpdate(BaseModel):
+    views: int
 # ================= CONEXIONES =================
 
 # 1. PostgreSQL
@@ -82,12 +85,36 @@ except Exception as e:
 
 @app.post("/subscribe/", tags=["1. Usuarios (Postgres)"])
 def create_subscription(user: User):
+    # Imprimimos en consola para ver qué está pasando (DEBUG)
+    print(f"[DEBUG] Intentando registrar: {user.email}")
+    
+    # 1. Buscamos si existe
+    cursor.execute("SELECT * FROM subscribers WHERE email = %s", (user.email,))
+    existing_user = cursor.fetchone()
+
     try:
-        cursor.execute("INSERT INTO subscribers (email, full_name, is_active, is_deleted) VALUES (%s, %s, %s, FALSE)",
-                       (user.email, user.full_name, user.is_active))
-        pg_conn.commit()
-        return {"message": "Usuario creado"}
+        if existing_user:
+            print("[DEBUG] ¡Usuario encontrado! Reactivando...")
+            # CASO A: Existe -> UPDATE
+            cursor.execute("""
+                UPDATE subscribers 
+                SET full_name = %s, is_active = %s, is_deleted = FALSE 
+                WHERE email = %s
+            """, (user.full_name, user.is_active, user.email))
+            pg_conn.commit()
+            return {"message": f"Usuario {user.email} reactivado exitosamente."}
+        else:
+            print("[DEBUG] Usuario nuevo. Creando...")
+            # CASO B: No existe -> INSERT
+            cursor.execute("""
+                INSERT INTO subscribers (email, full_name, is_active, is_deleted) 
+                VALUES (%s, %s, %s, FALSE)
+            """, (user.email, user.full_name, user.is_active))
+            pg_conn.commit()
+            return {"message": "Usuario registrado exitosamente"}
+            
     except Exception as e:
+        print(f"[ERROR] {e}")
         pg_conn.rollback()
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -120,10 +147,36 @@ def delete_subscriber(email: str):
 
 @app.post("/movies/", tags=["2. Películas (Mongo)"])
 def add_movie(movie: Movie):
+    """
+    Agrega una película nueva. 
+    Evita duplicados por título y reactiva películas borradas.
+    """
+    # 1. Buscamos si ya existe una película con ESE título exacto
+    existing_movie = movies_collection.find_one({"title": movie.title})
+
+    if existing_movie:
+        # Si existe, revisamos si estaba borrada o activa
+        if existing_movie.get("is_deleted") is True:
+            # CASO A: Estaba borrada -> La reactivamos y actualizamos datos
+            movies_collection.update_one(
+                {"title": movie.title},
+                {"$set": {"is_deleted": False, "genre": movie.genre, "year": movie.year}}
+            )
+            return {"message": f"La película '{movie.title}' estaba en la papelera y ha sido RECUPERADA."}
+        else:
+            # CASO B: Ya existe y está activa -> Error (No dejamos crearla)
+            raise HTTPException(status_code=400, detail=f"La película '{movie.title}' ya existe en el catálogo.")
+
+    # 2. Si NO existe, la creamos nueva
     movie_dict = movie.dict()
     movie_dict["is_deleted"] = False
-    movies_collection.insert_one(movie_dict)
-    return {"message": "Película agregada"}
+    
+    result = movies_collection.insert_one(movie_dict)
+    
+    # Truco visual: Convertimos el ID raro de Mongo a texto para ver el JSON bonito
+    movie_dict["_id"] = str(result.inserted_id)
+    
+    return {"message": "Película agregada exitosamente", "movie": movie_dict}
 
 @app.get("/movies/", tags=["2. Películas (Mongo)"])
 def list_movies():
@@ -151,7 +204,7 @@ def delete_movie(title: str):
 
 
 # ================= RECURSO 3: WATCHLIST (MongoDB) =================
-# Implementamos lógica similar (resumida para brevedad)
+
 
 @app.get("/watchlist/{email}", tags=["3. Mi Lista (Mongo)"])
 def get_watchlist(email: str):
@@ -172,7 +225,6 @@ def soft_delete_watchlist(email: str, movie_title: str):
 
 
 # ================= RECURSO 4: TENDENCIAS (Redis) =================
-# Redis es volátil, no suele llevar borrado lógico complejo, pero cumplimos el requisito de métodos.
 
 @app.get("/trending/", tags=["4. Tendencias (Redis)"])
 def get_trending():
@@ -184,11 +236,21 @@ def play_movie(movie: str):
     r.incr(movie)
     return {"msg": "Reproduciendo"}
 
+@app.patch("/trending/{movie_title}", tags=["4. Tendencias (Redis)"])
+def update_trending_count(movie_title: str, item: TrendingUpdate):
+    """
+    PATCH: Actualiza manualmente el contador de vistas de una película.
+    Útil para corregir datos o migrar contadores.
+    """
+
+    if not r.exists(movie_title):
+        raise HTTPException(status_code=404, detail="Esta película no está en tendencias")
+    
+    r.set(movie_title, item.views)
+    
+    return {"message": f"Contador de '{movie_title}' actualizado a {item.views} vistas"}
+
 @app.delete("/trending/{movie}", tags=["4. Tendencias (Redis)"])
 def reset_counter(movie: str):
-    # En Redis, borrar la key es lo estándar, pero para simular borrado lógico
-    # podríamos poner el contador a -1 o renombrar la key. 
-    # Para cumplir rúbrica usaremos DELETE real (Redis es caché, se permite excepciones)
-    # OJO: Si el profe es estricto, renombra la key a "deleted:movie"
     r.delete(movie) 
     return {"msg": "Contador reiniciado"}
